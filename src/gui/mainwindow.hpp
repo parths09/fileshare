@@ -12,6 +12,7 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QTextEdit>
+#include <QTimer>
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -118,6 +119,7 @@ private:
     QCheckBox* recv_direct_chk_ = nullptr;
     QComboBox* recv_iface_combo_ = nullptr;
     QCheckBox* auto_accept_chk_ = nullptr;
+    QCheckBox* keep_partial_chk_ = nullptr;
     QProgressBar* recv_progress_ = nullptr;
     QLabel* recv_status_label_ = nullptr;
     QLabel* recv_metrics_label_ = nullptr;
@@ -126,6 +128,9 @@ private:
     // Log drawer
     QTextEdit* log_view_ = nullptr;
     QPushButton* toggle_log_btn_ = nullptr;
+
+    // Auto-refresh discovery timer
+    QTimer* auto_discover_timer_ = nullptr;
 
     // Background worker threads & state
     std::atomic<bool> send_busy_{false};

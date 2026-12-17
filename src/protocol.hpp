@@ -11,6 +11,7 @@ constexpr uint8_t kFlagEncrypted = 0x01;
 
 constexpr uint16_t kDefaultTcpPort = 12345;
 constexpr uint16_t kDefaultUdpPort = 41234;
+constexpr const char* kIpv4MulticastGroup = "239.255.70.83";
 constexpr const char* kIpv6MulticastGroup = "ff02::4653";
 
 constexpr uint16_t kMaxFilenameLen = 255;
@@ -18,6 +19,7 @@ constexpr uint32_t kMinChunkSize = 4 * 1024;            // 4 KiB
 constexpr uint32_t kDefaultChunkSize = 512 * 1024;      // 512 KiB
 constexpr uint32_t kMaxChunkSize = 16 * 1024 * 1024;    // 16 MiB
 constexpr int kDefaultTimeoutSec = 30;
+constexpr int kDefaultAcceptWaitSec = 300;
 
 enum class MsgType : uint8_t {
     HelloMeta = 1,
@@ -64,9 +66,12 @@ constexpr size_t kChunkHeaderSize = 17;
 // VerifyResult: type(1) + status(1) + sha256(32) = 34 bytes
 constexpr size_t kVerifyResultSize = 34;
 
-// Discovery beacon packet (UDP):
-// magic(4)="FSHB" + version(1)=3 + flags(1) + tcp_port(2 BE) + hostname_len(1) + hostname(<=63)
+// Discovery beacon & probe packets (UDP):
+// Beacon: magic(4)="FSHB" + version(1)=3 + flags(1) + tcp_port(2 BE) + hostname_len(1) + hostname(<=63)
+// Probe:  magic(4)="FSHP" + version(1)=3 + reserved(3) = 8 bytes
 constexpr char kBeaconMagic[4] = {'F', 'S', 'H', 'B'};
+constexpr char kProbeMagic[4] = {'F', 'S', 'H', 'P'};
 constexpr size_t kBeaconPacketSize = 72;
+constexpr size_t kProbePacketSize = 8;
 
 }  // namespace fileshare

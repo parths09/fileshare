@@ -1,12 +1,19 @@
 #include "transfer.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <asio.hpp>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -31,6 +38,33 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 constexpr uint64_t kCheckpointIntervalBytes = 4ULL * 1024ULL * 1024ULL;  // 4 MiB
+
+// Async-signal-safe flag for CLI SIGINT / SIGTERM handling
+volatile std::sig_atomic_t g_signal_cancelled = 0;
+
+void handle_posix_signal(int) {
+    g_signal_cancelled = 1;
+}
+
+struct SignalGuard {
+    bool active = false;
+    void (*prev_int)(int) = nullptr;
+    void (*prev_term)(int) = nullptr;
+
+    explicit SignalGuard(bool enable) : active(enable) {
+        if (active) {
+            g_signal_cancelled = 0;
+            prev_int = std::signal(SIGINT, handle_posix_signal);
+            prev_term = std::signal(SIGTERM, handle_posix_signal);
+        }
+    }
+    ~SignalGuard() {
+        if (active) {
+            std::signal(SIGINT, prev_int);
+            std::signal(SIGTERM, prev_term);
+        }
+    }
+};
 
 struct PartMeta {
     Sha256Digest sha256{};
@@ -60,38 +94,50 @@ bool read_part_meta(const fs::path& meta_path, PartMeta& out_meta) {
     return Sha256::from_hex(hex, out_meta.sha256);
 }
 
-void tune_socket(tcp::socket& sock) {
-    asio::error_code ec;
-    sock.set_option(tcp::no_delay(true), ec);
-    sock.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ec);
-    sock.set_option(asio::socket_base::receive_buffer_size(2 * 1024 * 1024), ec);
+void tune_socket_fd(int fd) {
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    // Enable TCP keepalive so dropped Wi-Fi peers are detected cleanly without hanging.
+    // Leave SO_SNDBUF / SO_RCVBUF unset so Linux's TCP auto-tuning optimizes for Wi-Fi & 1GbE.
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int idle = 10;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 5;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
 }
 
+// Deterministic non-blocking poll()-based I/O session:
+// - Zero dangling async callbacks or timer races
+// - Resets idle timeout on EVERY partial send/recv progress (never falsely times out on slow links)
+// - Instant (<= 100ms) cancellation from GUI button or SIGINT/SIGTERM
+// - Uses MSG_NOSIGNAL so abrupt peer disconnects never trigger SIGPIPE
 class IoSession {
 public:
     IoSession(int timeout_sec, bool install_signals = true, std::atomic<bool>* external_cancel = nullptr)
-        : io_(),
+        : sig_guard_(install_signals),
+          io_(),
           socket_(io_),
-          timer_(io_),
-          poll_timer_(io_),
-          signals_(io_),
           timeout_sec_(timeout_sec),
-          external_cancel_(external_cancel),
-          cancelled_(false) {
-        if (install_signals) {
-            signals_.add(SIGINT);
-            signals_.add(SIGTERM);
-            arm_signals();
-        }
-        if (external_cancel_) {
-            arm_cancel_poll();
-        }
-    }
+          install_signals_(install_signals),
+          external_cancel_(external_cancel) {}
+
+    ~IoSession() { close(); }
 
     asio::io_context& io() { return io_; }
-    tcp::socket& socket() { return socket_; }
+    bool is_open() const { return socket_.is_open(); }
+
     bool cancelled() const {
-        return cancelled_ || (external_cancel_ && external_cancel_->load());
+        if (install_signals_ && g_signal_cancelled != 0) return true;
+        if (external_cancel_ && external_cancel_->load()) return true;
+        return false;
     }
 
     bool connect(const std::vector<tcp::endpoint>& endpoints, std::string& err_msg) {
@@ -99,32 +145,66 @@ public:
             err_msg = "Cancelled";
             return false;
         }
-        bool timed_out = false;
-        asio::error_code op_ec = asio::error::would_block;
+        std::string last_err = "No endpoints to connect to";
 
-        arm_timer(timeout_sec_, timed_out);
-        asio::async_connect(
-            socket_, endpoints,
-            [&](const asio::error_code& ec, const tcp::endpoint&) {
-                op_ec = ec;
-                timer_.cancel();
-            });
+        for (const auto& ep : endpoints) {
+            if (cancelled()) {
+                err_msg = "Cancelled";
+                return false;
+            }
+            close();
+            asio::error_code ec;
+            socket_.open(ep.protocol(), ec);
+            if (ec) {
+                last_err = "Socket open failed: " + ec.message();
+                continue;
+            }
+            socket_.non_blocking(true, ec);
+            if (ec) {
+                last_err = "Failed to set non-blocking mode: " + ec.message();
+                close();
+                continue;
+            }
 
-        run_until_done(op_ec);
-        if (cancelled()) {
-            err_msg = "Cancelled";
-            return false;
+            int fd = socket_.native_handle();
+            int rc = ::connect(fd, ep.data(), static_cast<socklen_t>(ep.size()));
+            if (rc == 0) {
+                tune_socket_fd(fd);
+                return true;
+            }
+            if (errno != EINPROGRESS) {
+                last_err = std::string("Connect failed: ") + std::strerror(errno);
+                close();
+                continue;
+            }
+
+            bool timed_out = false;
+            if (!poll_fd(fd, POLLOUT, timeout_sec_, timed_out, last_err)) {
+                close();
+                if (cancelled()) {
+                    err_msg = "Cancelled";
+                    return false;
+                }
+                if (timed_out) {
+                    last_err = "Connection timed out after " + std::to_string(timeout_sec_) + "s";
+                }
+                continue;
+            }
+
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+                last_err = std::string("Connect failed: ") + std::strerror(so_err ? so_err : errno);
+                close();
+                continue;
+            }
+
+            tune_socket_fd(fd);
+            return true;
         }
-        if (timed_out) {
-            err_msg = "Connection timed out after " + std::to_string(timeout_sec_) + "s";
-            return false;
-        }
-        if (op_ec) {
-            err_msg = "Connect failed: " + op_ec.message();
-            return false;
-        }
-        tune_socket(socket_);
-        return true;
+
+        err_msg = last_err;
+        return false;
     }
 
     bool accept(tcp::acceptor& acceptor, int accept_timeout_sec, std::string& err_msg) {
@@ -132,182 +212,236 @@ public:
             err_msg = "Cancelled";
             return false;
         }
-        bool timed_out = false;
-        asio::error_code op_ec = asio::error::would_block;
+        asio::error_code ec;
+        acceptor.non_blocking(true, ec);
+        int listen_fd = acceptor.native_handle();
+        auto start = Clock::now();
 
-        if (accept_timeout_sec > 0) {
-            timer_.expires_after(std::chrono::seconds(accept_timeout_sec));
-            timer_.async_wait([&](const asio::error_code& tec) {
-                if (!tec) {
-                    timed_out = true;
-                    asio::error_code ignore;
-                    acceptor.cancel(ignore);
+        while (true) {
+            if (cancelled()) {
+                err_msg = "Cancelled";
+                return false;
+            }
+
+            acceptor.accept(socket_, ec);
+            if (!ec) {
+                socket_.non_blocking(true, ec);
+                tune_socket_fd(socket_.native_handle());
+                return true;
+            }
+            if (ec != asio::error::would_block && ec != asio::error::try_again) {
+                err_msg = "Accept failed: " + ec.message();
+                return false;
+            }
+
+            int wait_ms = 100;
+            if (accept_timeout_sec > 0) {
+                double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+                if (elapsed >= static_cast<double>(accept_timeout_sec)) {
+                    err_msg = "Accept timed out after " + std::to_string(accept_timeout_sec) + "s";
+                    return false;
                 }
-            });
+            }
+
+            struct pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno != EINTR) {
+                err_msg = std::string("Accept poll failed: ") + std::strerror(errno);
+                return false;
+            }
         }
+    }
 
-        active_acceptor_ = &acceptor;
-        acceptor.async_accept(socket_, [&](const asio::error_code& ec) {
-            op_ec = ec;
-            timer_.cancel();
-        });
-
-        run_until_done(op_ec);
-        active_acceptor_ = nullptr;
-
-        if (cancelled()) {
-            err_msg = "Cancelled";
+    // Reads exactly `len` bytes. Resets idle timer whenever ANY byte makes progress.
+    bool read_exact(void* data, size_t len, std::string& err_msg, int override_timeout_sec = -1) {
+        if (len == 0) return true;
+        if (!socket_.is_open()) {
+            err_msg = "Socket is closed";
             return false;
         }
-        if (timed_out) {
-            err_msg = "Accept timed out after " + std::to_string(accept_timeout_sec) + "s";
-            return false;
+
+        const int eff_timeout = (override_timeout_sec >= 0) ? override_timeout_sec : timeout_sec_;
+        int fd = socket_.native_handle();
+        uint8_t* ptr = static_cast<uint8_t*>(data);
+        size_t done = 0;
+        auto last_progress = Clock::now();
+        int last_outq = -1;
+
+        while (done < len) {
+            if (cancelled()) {
+                close();
+                err_msg = "Cancelled";
+                return false;
+            }
+
+            ssize_t n = ::recv(fd, ptr + done, len - done, MSG_NOSIGNAL);
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+                last_progress = Clock::now();
+                continue;
+            }
+            if (n == 0) {
+                close();
+                err_msg = "Peer closed connection unexpectedly";
+                return false;
+            }
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                int e = errno;
+                close();
+                err_msg = std::string("Read failed: ") + std::strerror(e);
+                return false;
+            }
+
+            // If kernel TCP send buffer is still actively draining to the peer (e.g. waiting for
+            // VerifyResult on a slow/throttled link), count ACKed outgoing bytes as live progress!
+            int cur_outq = 0;
+            if (::ioctl(fd, TIOCOUTQ, &cur_outq) == 0) {
+                if (last_outq >= 0 && cur_outq < last_outq) {
+                    last_progress = Clock::now();
+                }
+                last_outq = cur_outq;
+            }
+
+            // Wait for data up to remaining idle timeout
+            if (eff_timeout > 0) {
+                double idle = std::chrono::duration<double>(Clock::now() - last_progress).count();
+                if (idle >= static_cast<double>(eff_timeout)) {
+                    close();
+                    err_msg = "Read timed out after " + std::to_string(eff_timeout) + "s (no data received)";
+                    return false;
+                }
+            }
+
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr < 0 && errno != EINTR) {
+                int e = errno;
+                close();
+                err_msg = std::string("Read poll failed: ") + std::strerror(e);
+                return false;
+            }
+            if (pr > 0 && (pfd.revents & POLLNVAL)) {
+                close();
+                err_msg = "Socket closed unexpectedly";
+                return false;
+            }
         }
-        if (op_ec) {
-            err_msg = "Accept failed: " + op_ec.message();
-            return false;
-        }
-        tune_socket(socket_);
         return true;
     }
 
-    bool read_exact(void* data, size_t len, std::string& err_msg) {
+    // Writes all `len` bytes. Resets idle timer whenever ANY byte makes progress.
+    bool write_all(const void* data, size_t len, std::string& err_msg, int override_timeout_sec = -1) {
         if (len == 0) return true;
-        if (cancelled()) {
-            err_msg = "Cancelled";
+        if (!socket_.is_open()) {
+            err_msg = "Socket is closed";
             return false;
         }
-        bool timed_out = false;
-        asio::error_code op_ec = asio::error::would_block;
 
-        arm_timer(timeout_sec_, timed_out);
-        asio::async_read(
-            socket_, asio::buffer(data, len),
-            [&](const asio::error_code& ec, size_t) {
-                op_ec = ec;
-                timer_.cancel();
-            });
+        const int eff_timeout = (override_timeout_sec >= 0) ? override_timeout_sec : timeout_sec_;
+        int fd = socket_.native_handle();
+        const uint8_t* ptr = static_cast<const uint8_t*>(data);
+        size_t done = 0;
+        auto last_progress = Clock::now();
 
-        run_until_done(op_ec);
-        if (cancelled()) {
-            err_msg = "Cancelled";
-            return false;
-        }
-        if (timed_out) {
-            err_msg = "Read timed out after " + std::to_string(timeout_sec_) + "s";
-            return false;
-        }
-        if (op_ec) {
-            err_msg = "Read failed: " + op_ec.message();
-            return false;
-        }
-        return true;
-    }
+        while (done < len) {
+            if (cancelled()) {
+                close();
+                err_msg = "Cancelled";
+                return false;
+            }
 
-    bool write_all(const void* data, size_t len, std::string& err_msg) {
-        if (len == 0) return true;
-        if (cancelled()) {
-            err_msg = "Cancelled";
-            return false;
-        }
-        bool timed_out = false;
-        asio::error_code op_ec = asio::error::would_block;
+            ssize_t n = ::send(fd, ptr + done, len - done, MSG_NOSIGNAL);
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+                last_progress = Clock::now();
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                int e = errno;
+                close();
+                err_msg = std::string("Write failed: ") + std::strerror(e);
+                return false;
+            }
 
-        arm_timer(timeout_sec_, timed_out);
-        asio::async_write(
-            socket_, asio::buffer(data, len),
-            [&](const asio::error_code& ec, size_t) {
-                op_ec = ec;
-                timer_.cancel();
-            });
+            if (eff_timeout > 0) {
+                double idle = std::chrono::duration<double>(Clock::now() - last_progress).count();
+                if (idle >= static_cast<double>(eff_timeout)) {
+                    close();
+                    err_msg = "Write timed out after " + std::to_string(eff_timeout) + "s (no network progress)";
+                    return false;
+                }
+            }
 
-        run_until_done(op_ec);
-        if (cancelled()) {
-            err_msg = "Cancelled";
-            return false;
-        }
-        if (timed_out) {
-            err_msg = "Write timed out after " + std::to_string(timeout_sec_) + "s";
-            return false;
-        }
-        if (op_ec) {
-            err_msg = "Write failed: " + op_ec.message();
-            return false;
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr < 0 && errno != EINTR) {
+                int e = errno;
+                close();
+                err_msg = std::string("Write poll failed: ") + std::strerror(e);
+                return false;
+            }
+            if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
+                close();
+                err_msg = std::string("Write failed: ") +
+                          (so_err ? std::strerror(so_err) : "Peer disconnected");
+                return false;
+            }
         }
         return true;
     }
 
     void close() {
-        asio::error_code ignore;
-        poll_timer_.cancel();
-        timer_.cancel();
-        signals_.cancel(ignore);
-        socket_.shutdown(tcp::socket::shutdown_both, ignore);
-        socket_.close(ignore);
+        if (socket_.is_open()) {
+            asio::error_code ignore;
+            socket_.shutdown(tcp::socket::shutdown_both, ignore);
+            socket_.close(ignore);
+        }
     }
 
 private:
-    void trigger_cancel() {
-        cancelled_ = true;
-        asio::error_code ignore;
-        timer_.cancel();
-        poll_timer_.cancel();
-        socket_.cancel(ignore);
-        socket_.close(ignore);
-        if (active_acceptor_) {
-            active_acceptor_->cancel(ignore);
+    bool poll_fd(int fd, short events, int timeout_sec, bool& timed_out, std::string& err_msg) {
+        auto start = Clock::now();
+        while (true) {
+            if (cancelled()) {
+                err_msg = "Cancelled";
+                return false;
+            }
+            if (timeout_sec > 0) {
+                double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+                if (elapsed >= static_cast<double>(timeout_sec)) {
+                    timed_out = true;
+                    return false;
+                }
+            }
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = events;
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr > 0) return true;
+            if (pr < 0 && errno != EINTR) {
+                err_msg = std::string("Poll failed: ") + std::strerror(errno);
+                return false;
+            }
         }
     }
 
-    void arm_signals() {
-        signals_.async_wait([this](const asio::error_code& ec, int) {
-            if (ec) return;
-            trigger_cancel();
-        });
-    }
-
-    void arm_cancel_poll() {
-        poll_timer_.expires_after(std::chrono::milliseconds(100));
-        poll_timer_.async_wait([this](const asio::error_code& ec) {
-            if (ec) return;
-            if (external_cancel_ && external_cancel_->load()) {
-                trigger_cancel();
-                return;
-            }
-            if (!cancelled_) {
-                arm_cancel_poll();
-            }
-        });
-    }
-
-    void arm_timer(int sec, bool& timed_out) {
-        if (sec <= 0) return;
-        timer_.expires_after(std::chrono::seconds(sec));
-        timer_.async_wait([this, &timed_out](const asio::error_code& ec) {
-            if (!ec) {
-                timed_out = true;
-                asio::error_code ignore;
-                socket_.cancel(ignore);
-            }
-        });
-    }
-
-    void run_until_done(asio::error_code& op_ec) {
-        while (op_ec == asio::error::would_block) {
-            if (io_.stopped()) io_.restart();
-            io_.run_one();
-        }
-    }
-
+    SignalGuard sig_guard_;
     asio::io_context io_;
     tcp::socket socket_;
-    asio::steady_timer timer_;
-    asio::steady_timer poll_timer_;
-    asio::signal_set signals_;
-    tcp::acceptor* active_acceptor_ = nullptr;
     int timeout_sec_;
+    bool install_signals_;
     std::atomic<bool>* external_cancel_;
-    bool cancelled_;
 };
 
 // ==================== FSH3 Encrypted / Framed Channel ====================
@@ -405,10 +539,8 @@ public:
         return true;
     }
 
-    // Sends a frame already placed at [buf + kFrameLenSize .. buf + kFrameLenSize + payload_len).
-    // Buffer must have at least kFrameLenSize + payload_len + kAeadTagSize bytes capacity.
-    // Encrypts in-place with zero extra allocations and sends in a single write_all().
-    bool write_frame_inplace(uint8_t* buf, uint32_t payload_len, std::string& err_msg) {
+    bool write_frame_inplace(uint8_t* buf, uint32_t payload_len, std::string& err_msg,
+                             int override_timeout_sec = -1) {
         write_u32_be(buf, payload_len);
         size_t total_wire = kFrameLenSize + payload_len;
         if (encrypted_) {
@@ -420,24 +552,24 @@ public:
             std::memcpy(buf + kFrameLenSize + payload_len, tag.data(), kAeadTagSize);
             total_wire += kAeadTagSize;
         }
-        return session_.write_all(buf, total_wire, err_msg);
+        return session_.write_all(buf, total_wire, err_msg, override_timeout_sec);
     }
 
-    bool write_small_frame(const uint8_t* payload, uint32_t payload_len, std::string& err_msg) {
+    bool write_small_frame(const uint8_t* payload, uint32_t payload_len, std::string& err_msg,
+                           int override_timeout_sec = -1) {
         std::vector<uint8_t> tmp(kFrameLenSize + payload_len + kAeadTagSize);
         if (payload_len > 0) {
             std::memcpy(tmp.data() + kFrameLenSize, payload, payload_len);
         }
-        return write_frame_inplace(tmp.data(), payload_len, err_msg);
+        return write_frame_inplace(tmp.data(), payload_len, err_msg, override_timeout_sec);
     }
 
-    // Reads & authenticates/decrypts one frame into reusable buf.
-    // On success, plaintext is at [buf.data() .. buf.data() + out_len).
     bool read_frame(std::vector<uint8_t>& buf, uint32_t max_len, uint32_t& out_len,
-                    bool& out_auth_failed, std::string& err_msg) {
+                    bool& out_auth_failed, std::string& err_msg,
+                    int override_timeout_sec = -1) {
         out_auth_failed = false;
         uint8_t len_hdr[kFrameLenSize] = {};
-        if (!session_.read_exact(len_hdr, kFrameLenSize, err_msg)) return false;
+        if (!session_.read_exact(len_hdr, kFrameLenSize, err_msg, override_timeout_sec)) return false;
 
         uint32_t frame_len = read_u32_be(len_hdr);
         if (frame_len == 0 || frame_len > max_len) {
@@ -449,7 +581,7 @@ public:
         if (buf.size() < wire_body) {
             buf.resize(wire_body);
         }
-        if (!session_.read_exact(buf.data(), wire_body, err_msg)) return false;
+        if (!session_.read_exact(buf.data(), wire_body, err_msg, override_timeout_sec)) return false;
 
         if (encrypted_) {
             Tag16 tag{};
@@ -475,7 +607,6 @@ private:
             return false;
         }
 
-        // Transcript salt = SHA-256(client_pub || server_pub)
         Sha256 transcript;
         if (is_client) {
             transcript.update(my_pub.data(), 32);
@@ -573,13 +704,16 @@ const char* verify_status_str(VerifyStatus st) {
     return "UNKNOWN";
 }
 
-bool send_verify_result(SecureChannel& ch, VerifyStatus status, const Sha256Digest& digest) {
+bool send_verify_result(SecureChannel& ch, IoSession& session,
+                        VerifyStatus status, const Sha256Digest& digest) {
+    if (!session.is_open()) return false;
     uint8_t msg[kVerifyResultSize] = {};
     msg[0] = static_cast<uint8_t>(MsgType::VerifyResult);
     msg[1] = static_cast<uint8_t>(status);
     std::memcpy(msg + 2, digest.data(), 32);
     std::string ignore_err;
-    return ch.write_small_frame(msg, sizeof(msg), ignore_err);
+    // Short 2-second timeout so sending an error reply can NEVER stall for 30s
+    return ch.write_small_frame(msg, sizeof(msg), ignore_err, /*override_timeout_sec=*/2);
 }
 
 }  // namespace
@@ -728,7 +862,7 @@ TransferStats send_file(const SendOptions& opts) {
         return stats;
     }
 
-    // 5. Wait for MetaResponse (accept / reject / resume offset)
+    // 5. Wait for MetaResponse (uses generous accept_wait_sec so user has time to click Accept!)
     emit_progress("waiting_accept", 0, 0, 0.0);
     if (!opts.quiet && !opts.json_stats) {
         std::cout << "Waiting for receiver to accept...\n";
@@ -736,7 +870,8 @@ TransferStats send_file(const SendOptions& opts) {
     std::vector<uint8_t> resp_buf;
     uint32_t resp_len = 0;
     bool auth_fail = false;
-    if (!channel.read_frame(resp_buf, 64, resp_len, auth_fail, stats.error)) {
+    int wait_sec = std::max(opts.timeout_sec, opts.accept_wait_sec);
+    if (!channel.read_frame(resp_buf, 64, resp_len, auth_fail, stats.error, wait_sec)) {
         if (opts.json_stats) print_json_stats(stats, "sender");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
@@ -798,7 +933,6 @@ TransferStats send_file(const SendOptions& opts) {
         }
     }
 
-    // Layout: [frame_len:4][chunk_hdr:17][payload:<=chunk_size][poly1305_tag:16]
     std::vector<uint8_t> frame_buf(kFrameLenSize + kChunkHeaderSize + opts.chunk_size + kAeadTagSize);
     uint64_t chunk_index = resume_offset / opts.chunk_size;
     uint64_t total_sent_pos = resume_offset;
@@ -825,7 +959,6 @@ TransferStats send_file(const SendOptions& opts) {
         }
 
         uint32_t data_len = static_cast<uint32_t>(got);
-        // When encrypted, 128-bit Poly1305 AEAD replaces CRC32 so we don't double-checksum!
         uint32_t crc = channel.is_encrypted() ? 0U : crc32_compute(payload_dst, data_len);
 
         hdr[0] = static_cast<uint8_t>(MsgType::Chunk);
@@ -852,6 +985,7 @@ TransferStats send_file(const SendOptions& opts) {
     }
 
     if (!stats.error.empty()) {
+        session.close();
         if (!opts.quiet && !opts.json_stats) std::cout << "\n";
         if (opts.json_stats) print_json_stats(stats, "sender");
         else std::cerr << "Error: " << stats.error << "\n";
@@ -863,6 +997,7 @@ TransferStats send_file(const SendOptions& opts) {
     fin_hdr[0] = static_cast<uint8_t>(MsgType::Fin);
     write_u64_be(fin_hdr + 1, chunk_index);
     if (!channel.write_small_frame(fin_hdr, sizeof(fin_hdr), stats.error)) {
+        session.close();
         if (!opts.quiet && !opts.json_stats) std::cout << "\n";
         if (opts.json_stats) print_json_stats(stats, "sender");
         else std::cerr << "Error: " << stats.error << "\n";
@@ -875,6 +1010,7 @@ TransferStats send_file(const SendOptions& opts) {
                   stats.resumed, resume_offset);
     uint32_t vlen = 0;
     if (!channel.read_frame(resp_buf, 128, vlen, auth_fail, stats.error)) {
+        session.close();
         if (!opts.quiet && !opts.json_stats) std::cout << "\n";
         if (opts.json_stats) print_json_stats(stats, "sender");
         else std::cerr << "Error: " << stats.error << "\n";
@@ -954,9 +1090,9 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         }
     }
 
-    tcp::endpoint bind_ep;
+    tcp::endpoint bind_ep = tcp::endpoint(tcp::v6(), opts.port);
     bool bind_dual_stack = true;
-    std::string listen_desc;
+    std::string listen_desc = "0.0.0.0 & [::]:" + std::to_string(opts.port);
 
     if (!chosen_iface.empty()) {
         auto ifinfo = find_interface(chosen_iface);
@@ -966,31 +1102,13 @@ TransferStats receive_file(const ReceiveOptions& opts) {
             else std::cerr << "Error: " << stats.error << "\n";
             return stats;
         }
-        if (!ifinfo->ipv6_link_local.empty()) {
-            auto v6 = asio::ip::make_address_v6(ifinfo->ipv6_link_local + "%" + ifinfo->name, ec);
-            if (!ec) {
-                bind_ep = tcp::endpoint(v6, opts.port);
-                bind_dual_stack = false;
-                listen_desc = "[" + ifinfo->ipv6_link_local + "%" + ifinfo->name + "]:" + std::to_string(opts.port);
-            }
-        }
-        if (listen_desc.empty() && !ifinfo->ipv4.empty()) {
-            auto v4 = asio::ip::make_address_v4(ifinfo->ipv4, ec);
-            if (!ec) {
-                bind_ep = tcp::endpoint(v4, opts.port);
-                bind_dual_stack = false;
-                listen_desc = ifinfo->ipv4 + ":" + std::to_string(opts.port);
-            }
-        }
-        if (listen_desc.empty()) {
+        if (ifinfo->ipv6_link_local.empty() && ifinfo->ipv4.empty()) {
             stats.error = "Interface '" + chosen_iface + "' has no IPv4 or IPv6 link-local address";
             if (opts.json_stats) print_json_stats(stats, "receiver");
             else std::cerr << "Error: " << stats.error << "\n";
             return stats;
         }
-    } else {
-        bind_ep = tcp::endpoint(tcp::v6(), opts.port);
-        listen_desc = "0.0.0.0 & [::]:" + std::to_string(opts.port);
+        listen_desc = chosen_iface + " (port " + std::to_string(opts.port) + ")";
     }
 
     acceptor.open(bind_ep.protocol(), ec);
@@ -1011,6 +1129,11 @@ TransferStats receive_file(const ReceiveOptions& opts) {
     acceptor.set_option(tcp::acceptor::reuse_address(true), ec);
     if (bind_dual_stack) {
         acceptor.set_option(asio::ip::v6_only(false), ec);
+    }
+    // Best-effort bind to specific NIC when --iface / --direct is set (works unprivileged on Linux 5.7+)
+    if (!chosen_iface.empty()) {
+        ::setsockopt(acceptor.native_handle(), SOL_SOCKET, SO_BINDTODEVICE,
+                     chosen_iface.c_str(), static_cast<socklen_t>(chosen_iface.size() + 1));
     }
     for (int attempt = 0; attempt < 12; ++attempt) {
         acceptor.bind(bind_ep, ec);
@@ -1088,7 +1211,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                            static_cast<uint8_t>(MetaStatus::ProtocolError)};
         std::string ignore;
-        channel.write_small_frame(resp, sizeof(resp), ignore);
+        channel.write_small_frame(resp, sizeof(resp), ignore, 2);
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
@@ -1110,7 +1233,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                            static_cast<uint8_t>(MetaStatus::ProtocolError)};
         std::string ignore;
-        channel.write_small_frame(resp, sizeof(resp), ignore);
+        channel.write_small_frame(resp, sizeof(resp), ignore, 2);
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
@@ -1123,7 +1246,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                            static_cast<uint8_t>(MetaStatus::ProtocolError)};
         std::string ignore;
-        channel.write_small_frame(resp, sizeof(resp), ignore);
+        channel.write_small_frame(resp, sizeof(resp), ignore, 2);
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
@@ -1195,22 +1318,22 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                            static_cast<uint8_t>(MetaStatus::Reject)};
         std::string ignore;
-        channel.write_small_frame(resp, sizeof(resp), ignore);
+        channel.write_small_frame(resp, sizeof(resp), ignore, 2);
         stats.error = "Transfer rejected by user";
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cout << "Transfer rejected.\n";
         return stats;
     }
 
-    // 4. Check if final file is already identical
-    if (!opts.no_resume && fs::exists(final_path, fsec) && fs::is_regular_file(final_path, fsec)) {
+    // 4. Check if final file is already identical (always safe idempotent skip)
+    if (fs::exists(final_path, fsec) && fs::is_regular_file(final_path, fsec)) {
         if (fs::file_size(final_path, fsec) == file_size) {
             Sha256Digest existing_hash{};
             if (Sha256::hash_file(final_path, existing_hash) && existing_hash == expected_sha256) {
                 uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                                    static_cast<uint8_t>(MetaStatus::AlreadyComplete)};
                 write_u64_be(resp + 2, file_size);
-                channel.write_small_frame(resp, sizeof(resp), stats.error);
+                channel.write_small_frame(resp, sizeof(resp), stats.error, 5);
                 stats.success = true;
                 stats.already_complete = true;
                 session.close();
@@ -1221,11 +1344,11 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         }
     }
 
-    // 5. Determine resume offset from existing .part + .part.meta
+    // 5. Determine resume offset if keep_partial (--resume) is enabled and valid .part exists
     uint64_t resume_offset = 0;
     Sha256 running_hash;
 
-    if (!opts.no_resume && fs::exists(part_path, fsec) && fs::exists(meta_path, fsec)) {
+    if (opts.keep_partial && fs::exists(part_path, fsec) && fs::exists(meta_path, fsec)) {
         PartMeta pm{};
         if (read_part_meta(meta_path, pm) &&
             pm.sha256 == expected_sha256 &&
@@ -1287,20 +1410,27 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         uint8_t resp[kMetaResponseSize] = {static_cast<uint8_t>(MsgType::MetaResponse),
                                            static_cast<uint8_t>(MetaStatus::Reject)};
         std::string ignore;
-        channel.write_small_frame(resp, sizeof(resp), ignore);
+        channel.write_small_frame(resp, sizeof(resp), ignore, 2);
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
     }
 
     PartMeta current_meta{expected_sha256, file_size, chunk_size, resume_offset};
-    write_part_meta(meta_path, current_meta);
+    if (opts.keep_partial) {
+        write_part_meta(meta_path, current_meta);
+    }
 
     uint8_t resp[kMetaResponseSize] = {};
     resp[0] = static_cast<uint8_t>(MsgType::MetaResponse);
     resp[1] = static_cast<uint8_t>(MetaStatus::Accept);
     write_u64_be(resp + 2, resume_offset);
     if (!channel.write_small_frame(resp, sizeof(resp), stats.error)) {
+        outfile.close();
+        if (!opts.keep_partial) {
+            fs::remove(part_path, fsec);
+            fs::remove(meta_path, fsec);
+        }
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "Error: " << stats.error << "\n";
         return stats;
@@ -1332,7 +1462,11 @@ TransferStats receive_file(const ReceiveOptions& opts) {
 
         uint32_t flen = 0;
         if (!channel.read_frame(frame_buf, max_chunk_frame, flen, auth_fail, stats.error)) {
-            fail_status = auth_fail ? VerifyStatus::AuthError : VerifyStatus::ProtocolError;
+            if (session.cancelled()) {
+                fail_status = VerifyStatus::Cancelled;
+            } else {
+                fail_status = auth_fail ? VerifyStatus::AuthError : VerifyStatus::ProtocolError;
+            }
             break;
         }
 
@@ -1363,7 +1497,6 @@ TransferStats receive_file(const ReceiveOptions& opts) {
 
         const uint8_t* payload = frame_buf.data() + kChunkHeaderSize;
 
-        // When unencrypted, verify per-chunk CRC32 (encrypted mode already verified 128-bit Poly1305 AEAD!)
         if (!channel.is_encrypted()) {
             uint32_t actual_crc = crc32_compute(payload, data_len);
             if (actual_crc != expected_crc) {
@@ -1373,7 +1506,6 @@ TransferStats receive_file(const ReceiveOptions& opts) {
             }
         }
 
-        // Duplicate chunk handling (idempotent)
         if (chunk_index < expected_chunk_index) {
             stats.duplicate_chunks_skipped++;
             continue;
@@ -1403,7 +1535,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
         session_received += data_len;
         bytes_since_checkpoint += data_len;
 
-        if (bytes_since_checkpoint >= kCheckpointIntervalBytes) {
+        if (opts.keep_partial && bytes_since_checkpoint >= kCheckpointIntervalBytes) {
             outfile.flush();
             current_meta.verified_bytes = bytes_on_disk;
             write_part_meta(meta_path, current_meta);
@@ -1425,15 +1557,26 @@ TransferStats receive_file(const ReceiveOptions& opts) {
     outfile.close();
 
     if (fail_status != VerifyStatus::Ok) {
-        if (opts.no_resume) {
-            fs::remove(part_path, fsec);
-            fs::remove(meta_path, fsec);
-        } else {
+        // Delete incomplete files cleanly unless --resume (keep_partial) was explicitly requested
+        // AND the failure wasn't a user cancel or cryptographic corruption.
+        bool should_keep = opts.keep_partial &&
+                           fail_status != VerifyStatus::Cancelled &&
+                           fail_status != VerifyStatus::AuthError &&
+                           fail_status != VerifyStatus::ChunkCrcError &&
+                           fail_status != VerifyStatus::HashMismatch;
+        if (should_keep) {
             current_meta.verified_bytes = bytes_on_disk;
             write_part_meta(meta_path, current_meta);
+        } else {
+            fs::remove(part_path, fsec);
+            fs::remove(meta_path, fsec);
         }
-        Sha256Digest zero_hash{};
-        send_verify_result(channel, fail_status, zero_hash);
+
+        // Only send error reply if the socket is still alive (never block on a timed-out socket!)
+        if (session.is_open() && fail_status != VerifyStatus::Cancelled) {
+            Sha256Digest zero_hash{};
+            send_verify_result(channel, session, fail_status, zero_hash);
+        }
         session.close();
         if (!opts.quiet && !opts.json_stats) std::cout << "\n";
         if (opts.json_stats) print_json_stats(stats, "receiver");
@@ -1443,8 +1586,10 @@ TransferStats receive_file(const ReceiveOptions& opts) {
 
     if (!flush_ok) {
         stats.error = "Failed to flush output file to disk";
+        fs::remove(part_path, fsec);
+        fs::remove(meta_path, fsec);
         Sha256Digest zero_hash{};
-        send_verify_result(channel, VerifyStatus::IoError, zero_hash);
+        send_verify_result(channel, session, VerifyStatus::IoError, zero_hash);
         session.close();
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "\nError: " << stats.error << "\n";
@@ -1459,9 +1604,14 @@ TransferStats receive_file(const ReceiveOptions& opts) {
     if (bytes_on_disk != file_size) {
         stats.error = "Size mismatch: expected " + std::to_string(file_size) +
                       " bytes, received " + std::to_string(bytes_on_disk);
-        current_meta.verified_bytes = bytes_on_disk;
-        write_part_meta(meta_path, current_meta);
-        send_verify_result(channel, VerifyStatus::SizeMismatch, actual_hash);
+        if (opts.keep_partial) {
+            current_meta.verified_bytes = bytes_on_disk;
+            write_part_meta(meta_path, current_meta);
+        } else {
+            fs::remove(part_path, fsec);
+            fs::remove(meta_path, fsec);
+        }
+        send_verify_result(channel, session, VerifyStatus::SizeMismatch, actual_hash);
         session.close();
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "\nError: " << stats.error << "\n";
@@ -1473,7 +1623,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
                       ", got " + Sha256::to_hex(actual_hash) + ")";
         fs::remove(part_path, fsec);
         fs::remove(meta_path, fsec);
-        send_verify_result(channel, VerifyStatus::HashMismatch, actual_hash);
+        send_verify_result(channel, session, VerifyStatus::HashMismatch, actual_hash);
         session.close();
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "\nError: " << stats.error << "\n";
@@ -1484,7 +1634,9 @@ TransferStats receive_file(const ReceiveOptions& opts) {
     fs::rename(part_path, final_path, fsec);
     if (fsec) {
         stats.error = "Failed to finalize file: " + fsec.message();
-        send_verify_result(channel, VerifyStatus::IoError, actual_hash);
+        fs::remove(part_path, fsec);
+        fs::remove(meta_path, fsec);
+        send_verify_result(channel, session, VerifyStatus::IoError, actual_hash);
         session.close();
         if (opts.json_stats) print_json_stats(stats, "receiver");
         else std::cerr << "\nError: " << stats.error << "\n";
@@ -1492,7 +1644,7 @@ TransferStats receive_file(const ReceiveOptions& opts) {
     }
     fs::remove(meta_path, fsec);
 
-    send_verify_result(channel, VerifyStatus::Ok, actual_hash);
+    send_verify_result(channel, session, VerifyStatus::Ok, actual_hash);
     session.close();
 
     double elapsed = std::chrono::duration<double>(Clock::now() - xfer_start).count();

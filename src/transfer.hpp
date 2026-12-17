@@ -35,6 +35,7 @@ struct SendOptions {
     bool encrypt = true;
     uint32_t chunk_size = kDefaultChunkSize;
     int timeout_sec = kDefaultTimeoutSec;
+    int accept_wait_sec = kDefaultAcceptWaitSec;  // Wait time for receiver user to accept prompt
     bool quiet = false;
     bool json_stats = false;
     bool install_signal_handlers = true;
@@ -52,7 +53,7 @@ struct ReceiveOptions {
     int timeout_sec = kDefaultTimeoutSec;
     int accept_timeout_sec = 0;  // 0 = wait indefinitely until Ctrl+C / cancel
     bool auto_accept = false;
-    bool no_resume = false;
+    bool keep_partial = false;   // false (default) = delete incomplete .part files on any failure/cancel
     bool enable_beacon = true;
     bool quiet = false;
     bool json_stats = false;

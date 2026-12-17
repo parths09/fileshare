@@ -43,7 +43,8 @@ void print_help() {
         << "  --direct               Direct Ethernet cable mode (auto-picks wired NIC + IPv6 link-local)\n"
         << "  --yes, -y              Auto-accept incoming file without prompt\n"
         << "  --no-encrypt           Disable X25519 + ChaCha20-Poly1305 encryption (plaintext mode)\n"
-        << "  --no-resume            Disable resuming from .part files\n"
+        << "  --resume               Keep .part checkpoint on network drop to resume on retry\n"
+        << "  --no-resume            Delete incomplete .part files on any failure (default)\n"
         << "  --no-beacon            Disable UDP peer discovery beacon\n"
         << "  --timeout <sec>        I/O timeout in seconds (default: " << kDefaultTimeoutSec << ")\n"
         << "  --accept-timeout <sec> Stop waiting for a sender after <sec> seconds (default: 0 = forever)\n"
@@ -367,8 +368,10 @@ int main(int argc, char* argv[]) {
                 opts.auto_accept = true;
             } else if (arg == "--no-encrypt") {
                 opts.encrypt = false;
+            } else if (arg == "--resume") {
+                opts.keep_partial = true;
             } else if (arg == "--no-resume") {
-                opts.no_resume = true;
+                opts.keep_partial = false;
             } else if (arg == "--no-beacon") {
                 opts.enable_beacon = false;
             } else if (arg == "--timeout" && i + 1 < argc) {

@@ -117,6 +117,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     applyTheme();
     refreshInterfaces();
     startPeerDiscovery();
+
+    // Periodically auto-discover peers while on the Send tab so receivers appear automatically
+    auto_discover_timer_ = new QTimer(this);
+    connect(auto_discover_timer_, &QTimer::timeout, this, [this]() {
+        if (stack_->currentIndex() == 0 && !send_busy_) {
+            startPeerDiscovery();
+        }
+    });
+    auto_discover_timer_->start(5000);
 }
 
 MainWindow::~MainWindow() {
@@ -422,6 +431,10 @@ QWidget* MainWindow::buildReceivePage() {
     opt2->addStretch();
     opt2->addWidget(recv_port_spin_);
     cfg->addLayout(opt2);
+
+    keep_partial_chk_ = new QCheckBox("Keep partial file to resume if interrupted (unchecked = auto-delete incomplete files)", cfg_card);
+    keep_partial_chk_->setChecked(false);
+    cfg->addWidget(keep_partial_chk_);
 
     layout->addWidget(cfg_card);
 
@@ -965,6 +978,7 @@ void MainWindow::onReceiveToggleClicked() {
     opts.iface = recv_iface_combo_->currentData().toString().toStdString();
     opts.direct_mode = recv_direct_chk_->isChecked();
     opts.auto_accept = auto_accept_chk_->isChecked();
+    opts.keep_partial = keep_partial_chk_->isChecked();
     opts.enable_beacon = true;
     opts.quiet = true;
     opts.install_signal_handlers = false;

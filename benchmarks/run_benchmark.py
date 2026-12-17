@@ -35,6 +35,8 @@ def run_once(src: Path, dst_dir: Path, chunk_kib: int, encrypt: bool = True, no_
     ]
     if no_resume:
         rx_cmd.append("--no-resume")
+    else:
+        rx_cmd.append("--resume")
     if not encrypt:
         rx_cmd.append("--no-encrypt")
         tx_cmd.append("--no-encrypt")

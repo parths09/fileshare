@@ -4,18 +4,20 @@ A fast, self-contained C++17 tool (modern **Qt5 Desktop AppImage** + **zero-depe
 
 ## Key Features
 
-- **Portable Linux AppImage (`FileShare-x86_64.AppImage`)**: Modern dark-theme Qt5 desktop GUI (drag-and-drop file picker, live peer discovery, Direct Ethernet toggle, progress/speed/ETA, incoming confirmation dialog) built on Ubuntu 20.04 (`glibc 2.31+`) so it runs across Ubuntu 20.04+, Debian 11+, Fedora, Arch, Mint, and Pop!_OS. Also dispatches CLI commands when invoked with arguments (`send`, `receive`, `discover`, `interfaces`).
-- **Zero-Dependency Standalone Linux CLI**: Compiles to a single static executable (`ldd` reports `not a dynamic executable`) with built-in SHA-256, CRC32, and header-only standalone Asio.
-- **Direct Laptop-to-Laptop Ethernet Mode (`--direct`)**: Uses **IPv6 link-local (`fe80::/64`)** and **IPv6 link-local multicast (`ff02::4653`)** discovery so two Linux machines plugged directly together with a standard Ethernet cable can discover and transfer files with **zero DHCP or manual IPv4 configuration**.
+- **Portable Linux AppImage (`FileShare-x86_64.AppImage`)**: Modern dark-theme Qt5 desktop GUI (drag-and-drop file picker, auto-refreshing peer discovery, Direct Ethernet toggle, progress/speed/ETA, incoming confirmation dialog with 6-digit SAS code) built on Ubuntu 20.04 (`glibc 2.31+`) so it runs across Ubuntu 20.04+, Debian 11+, Fedora, Arch, Mint, and Pop!_OS. Also dispatches CLI commands when invoked with arguments (`send`, `receive`, `discover`, `interfaces`).
+- **Zero-Dependency Standalone Linux CLI**: Compiles to a single static executable (`ldd` reports `not a dynamic executable`) with built-in SHA-256, CRC32, HKDF-SHA256, X25519, ChaCha20-Poly1305, and header-only standalone Asio.
+- **Resilient LAN & Direct Ethernet Peer Discovery (`--direct`)**:
+  - Combines **active unicast LAN probing** (`/proc/net/arp` neighbors + local `/24` sweep) with IPv4 broadcast, IPv4 multicast (`239.255.70.83`), and **IPv6 link-local multicast (`ff02::4653`)** so peers are discovered even when Wi-Fi routers drop broadcast/multicast frames or a host firewall (`ufw`) filters unsolicited UDP.
+  - Direct laptop-to-laptop Ethernet mode (`--direct`) uses **IPv6 link-local (`fe80::/64`)** so two Linux machines plugged directly together with a standard Cat5e/Cat6 cable transfer files with **zero DHCP or manual IPv4 configuration**.
 - **End-to-End Authenticated Encryption (Default On, ~1% Overhead)**:
   - 1-RTT **X25519** ephemeral key exchange (`RFC 7748`) + **HKDF-SHA256** (`RFC 5869`) directional key derivation + 6-digit SAS verification code.
   - Zero-copy in-place **ChaCha20-Poly1305 AEAD** (`RFC 8439`) encrypts **all** metadata (filename, size, hash) and file chunks with a 128-bit authentication tag per frame—replacing redundant CRC32 so encrypted throughput matches plaintext within ~1% (saturating 1 Gbps Ethernet with zero speed loss).
   - Active downgrade protection rejects unencrypted peers unless both sides explicitly pass `--no-encrypt`.
-- **Two-Layer Integrity & Resumable Transfers**:
+- **Two-Layer Integrity, Clean Failure Handling & Opt-In Resume**:
   - Per-frame **Poly1305 AEAD** (or CRC32 in `--no-encrypt` mode) + full-file **SHA-256** verification before atomically renaming `<file>.part` → `<file>`.
-  - Periodic `.part.meta` checkpoints allow interrupted transfers to resume from the last verified chunk boundary (automatically truncating corrupt/partial tails).
+  - **Clean by default**: automatically deletes incomplete `.part` / `.part.meta` files on any timeout, disconnect, corruption, or cancel. Pass `--resume` (or check the GUI resume box) to retain `.part.meta` checkpoints and resume interrupted transfers from the last verified chunk.
   - Idempotent duplicate-chunk handling and instant skip if the receiver already has an identical verified file.
-  - Async Asio I/O with per-operation timeouts (`--timeout`) and clean `SIGINT`/`SIGTERM` cancellation.
+  - Deterministic non-blocking `poll()` I/O with per-byte idle-timeout reset, Linux `TIOCOUTQ` send-queue drain tracking, `TCP_KEEPALIVE`, `MSG_NOSIGNAL`, and instant `SIGINT`/`SIGTERM`/GUI cancellation.
 - **Hardened Wire Protocol (`FSH3` v3)**: Strict bounds checking on filename and chunk lengths (OOM DoS protection) and filename sanitization (path-traversal protection).
 
 ## Quick Start
@@ -101,10 +103,11 @@ cmake --build build -j
 # C++ unit tests (SHA-256 NIST, CRC32, RFC 5869 HKDF, RFC 7748 X25519, RFC 8439 ChaCha20-Poly1305, sanitization)
 ctest --test-dir build --output-on-failure
 
-# 14 end-to-end integration tests (encrypted IPv4/IPv6 + SAS, downgrade rejection,
-# tampered AEAD rejection, 0-byte file, spaces in filename, idempotent skip,
-# path-traversal attack, oversized-chunk DoS, corrupted-chunk CRC32, duplicate chunks,
-# partial-write truncation + encrypted resume, I/O timeout, async discovery)
+# 19 end-to-end integration & regression tests (encrypted IPv4/IPv6 + SAS, downgrade rejection,
+# tampered AEAD rejection, 0-byte file, spaces in filename, idempotent skip, path-traversal,
+# oversized-chunk DoS, corrupted CRC32, duplicate chunks, opt-in --resume, stalled-peer timeout,
+# throttled slow-link transfer > idle timeout, mid-transfer blackhole & cancel cleanup,
+# delayed user accept > timeout, 256-frame stress test, async discovery)
 python3 tests/integration_tests.py
 ```
 
@@ -117,7 +120,12 @@ You can validate two completely isolated network stacks (and prove zero OS packa
 
 This creates an isolated IPv6-enabled Docker bridge network, runs `fileshare receive --direct` in one container and `fileshare send --direct` in another with zero manual IP configuration (discovering over IPv6 link-local multicast `ff02::4653` and transferring over `fe80::/64`), and verifies the resulting 16 MiB file with `sha256sum`.
 
-**Verified Container Result:** 16 MiB transferred encrypted (`X25519 + ChaCha20-Poly1305`) container-to-container over isolated IPv6 link-local in `0.14s` (**112.28 MiB/s** inside Docker Desktop VM), `sha256sum` **PASS**.
+**Verified Container Result:** 16 MiB transferred encrypted (`X25519 + ChaCha20-Poly1305`) container-to-container over isolated IPv6 link-local in `0.12s` (**138.59 MiB/s** inside Docker Desktop VM), `sha256sum` **PASS**.
+
+> **Firewall Note (Ubuntu / Linux Mint `ufw`):** If a host firewall blocks incoming LAN discovery or transfers, allow the transfer and discovery ports:
+> ```bash
+> sudo ufw allow 12345/tcp && sudo ufw allow 41234/udp
+> ```
 
 ### Interactive Two-Laptop GUI Simulator (Single PC, Virtual Ethernet Cable)
 To visually test the **GUI AppImage** between two isolated machines on a single Linux PC without a second laptop, run the Linux network-namespace (`ip netns` + `veth`) simulator:
@@ -174,8 +182,8 @@ Measured locally with `python3 benchmarks/run_benchmark.py --size-mb 128` on loo
 │   ├── main.cpp               # CLI & interactive entry point
 │   ├── gui/                   # Modern dark-theme Qt5 desktop GUI (fileshare-gui)
 │   ├── protocol.hpp           # FSH3 v3 wire framing constants & message types
-│   ├── transfer.hpp/.cpp      # Async Asio TCP, X25519+ChaCha20-Poly1305 AEAD, checkpoints & resume
-│   ├── discovery.hpp/.cpp     # Non-blocking IPv4 broadcast + IPv6 link-local multicast
+│   ├── transfer.hpp/.cpp      # Non-blocking poll() TCP, X25519+ChaCha20-Poly1305 AEAD, TIOCOUTQ & resume
+│   ├── discovery.hpp/.cpp     # Active unicast probe (ARP+/24) + IPv4/IPv6 multicast & broadcast
 │   ├── net_ifaces.hpp/.cpp    # Linux interface enumeration & --direct NIC selection
 │   ├── crypto.hpp/.cpp        # Zero-dependency SHA-256, CRC32, HKDF, X25519, ChaCha20-Poly1305
 │   └── utils.hpp              # Portable big-endian helpers & filename sanitization
@@ -186,8 +194,8 @@ Measured locally with `python3 benchmarks/run_benchmark.py --size-mb 128` on loo
 │   ├── fileshare.desktop      # Freedesktop desktop entry
 │   └── fileshare.svg          # Vector application icon
 ├── tests/
-│   ├── unit_tests.cpp         # C++ unit tests (SHA-256, CRC32, sanitization)
-│   ├── integration_tests.py   # 12 end-to-end protocol, security & fault tests
+│   ├── unit_tests.cpp         # C++ unit tests (NIST SHA-256 & RFC 5869/7748/8439 crypto vectors)
+│   ├── integration_tests.py   # 19 end-to-end protocol, security, throttling & fault-injection tests
 │   └── sim_two_laptops_gui.sh # Single-PC 2-laptop virtual Ethernet GUI simulator
 ├── benchmarks/
 │   └── run_benchmark.py       # Loopback chunk-size sweep & crash-recovery benchmark
