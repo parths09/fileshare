@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FileShare
+Comment=Fast, verified LAN & Direct Ethernet file transfer
+Exec=fileshare-gui
+Icon=fileshare
+Categories=Network;FileTransfer;Utility;
+Terminal=false
+StartupWMClass=fileshare-gui

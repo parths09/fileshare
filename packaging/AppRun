@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# If CLI subcommands/flags are provided, dispatch directly to the static CLI binary
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        send|receive|discover|interfaces|--help|-h|--version|-v)
+            exec "$HERE/usr/bin/fileshare" "$@"
+            ;;
+    esac
+fi
+
+export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins"
+export QT_QPA_PLATFORM_PLUGIN_PATH="$HERE/usr/plugins/platforms"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+# Prefer xcb (works seamlessly on both X11 and XWayland across all distros)
+if [ -z "${QT_QPA_PLATFORM:-}" ]; then
+    export QT_QPA_PLATFORM="xcb"
+fi
+
+exec "$HERE/usr/bin/fileshare-gui" "$@"
